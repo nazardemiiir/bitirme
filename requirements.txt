@@ -9,3 +9,7 @@ jupyter
 fastapi
 uvicorn
 osmnx
+kafka-python>=2.1
+psycopg[binary]
+redis
+websockets

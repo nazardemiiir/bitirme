@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canlı Filo Takibi</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#f5f6f8; --panel:#fff; --ink:#1d2433; --muted:#667085; --line:#e4e7ec; --good:#15803d; --bad:#b42318; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font-family:"Segoe UI", system-ui, sans-serif; color:var(--ink); background:var(--bg); }
+  .app { display:grid; grid-template-columns:340px 1fr; height:100vh; }
+  aside { background:var(--panel); border-right:1px solid var(--line); padding:20px; overflow-y:auto; display:flex; flex-direction:column; gap:16px; }
+  h1 { font-size:17px; margin:0; }
+  .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+  .conn { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; background:#fef3f2; color:var(--bad); }
+  .conn.on { background:#ecfdf3; color:var(--good); }
+  .conn i { width:8px; height:8px; border-radius:50%; background:currentColor; }
+  .clock { font-size:30px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .stat .v { font-size:20px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .stat .k { font-size:12px; color:var(--muted); }
+  label { font-size:12px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .veh { display:flex; align-items:center; gap:8px; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; }
+  .veh .t { margin-left:auto; font-variant-numeric:tabular-nums; color:var(--muted); }
+  .dot { width:12px; height:12px; border-radius:50%; flex:none; }
+  .list { display:flex; flex-direction:column; gap:6px; }
+  .log { font-size:12px; font-family:Consolas, monospace; background:#0f172a; color:#cbd5e1; border-radius:8px; padding:10px; height:200px; overflow-y:auto; line-height:1.5; }
+  .log .d { color:#4ade80; } .log .p { color:#60a5fa; }
+  .empty { font-size:13px; color:var(--muted); background:#f9fafb; border:1px dashed var(--line); border-radius:8px; padding:12px; line-height:1.5; }
+  code { background:#f2f4f7; padding:1px 5px; border-radius:4px; }
+  #map { height:100%; }
+  .pin { width:24px; height:24px; border-radius:50%; background:#fff; border:2px solid #344054; display:grid; place-items:center; font-size:11px; font-weight:700; color:#344054; }
+  .pin.done { background:#dcfce7; border-color:var(--good); color:var(--good); }
+  .depot { width:28px; height:28px; border-radius:6px; background:#111827; color:#fff; display:grid; place-items:center; font-size:13px; font-weight:700; }
+  .car { width:24px; height:24px; border-radius:6px; border:2px solid #fff; color:#fff; display:grid; place-items:center; font-size:11px; font-weight:700; box-shadow:0 1px 4px rgba(0,0,0,.45); }
+  @media (max-width:800px) { .app { grid-template-columns:1fr; grid-template-rows:auto 60vh; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div>
+      <h1>Canlı Filo Takibi</h1>
+      <div class="sub">Kafka → Telemetri servisi → WebSocket</div>
+    </div>
+    <span class="conn" id="conn"><i></i><span id="connText">Bağlanıyor…</span></span>
+
+    <div id="empty" class="empty">Henüz sefer yok. Terminalde <code>python run_simulator.py</code> çalıştır; araçlar burada canlı görünecek.</div>
+
+    <div id="tripBox" hidden>
+      <div class="sub" id="tripId"></div>
+      <div class="clock" id="clock">--:--</div>
+      <div class="stats" style="margin-top:10px">
+        <div class="stat"><div class="v" id="delivered">0 / 0</div><div class="k">Teslimat</div></div>
+        <div class="stat"><div class="v" id="rate">0</div><div class="k">Olay / saniye</div></div>
+      </div>
+    </div>
+
+    <div class="list" id="vehList"></div>
+
+    <div>
+      <label>Kafka olay akışı</label>
+      <div class="log" id="log"></div>
+    </div>
+  </aside>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const COLORS = ["#1f6feb", "#e8590c", "#2f9e44", "#c2255c", "#7048e8"];
+const color = (v) => COLORS[(v - 1) % COLORS.length];
+const $ = (id) => document.getElementById(id);
+
+const map = L.map("map").setView([40.755, -73.98], 13);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap katkıcıları" }).addTo(map);
+
+let plan = null, layers = [], stopMarkers = {}, cars = {}, trails = {}, delivered = new Set(), eventCount = 0;
+
+function divIcon(html, cls, size) { return L.divIcon({ html: `<div class="${cls}">${html}</div>`, className: "", iconSize: [size, size], iconAnchor: [size / 2, size / 2] }); }
+
+function log(html, cls = "") {
+  const el = $("log");
+  el.insertAdjacentHTML("afterbegin", `<div class="${cls}">${html}</div>`);
+  while (el.children.length > 80) el.lastChild.remove();
+}
+
+function drawPlan(p) {
+  layers.forEach(l => map.removeLayer(l)); layers = []; stopMarkers = {};
+  Object.values(cars).forEach(m => map.removeLayer(m)); cars = {};
+  Object.values(trails).forEach(t => map.removeLayer(t)); trails = {};
+  plan = p; delivered = new Set(p.delivered || []);
+  layers.push(L.marker(p.depot, { icon: divIcon("D", "depot", 28) }).addTo(map));
+  p.stops.forEach((s, i) => {
+    const m = L.marker(s, { icon: divIcon(i + 1, "pin" + (delivered.has(i + 1) ? " done" : ""), 24) }).addTo(map);
+    stopMarkers[i + 1] = m; layers.push(m);
+  });
+  p.routes.forEach(r => {
+    if (!r.path || r.stop_order.length <= 2) return;
+    layers.push(L.polyline(r.path, { color: color(r.vehicle), weight: 4, opacity: .35 }).addTo(map));
+  });
+  fitPlan();
+  $("empty").hidden = true; $("tripBox").hidden = false;
+  $("tripId").textContent = `Sefer ${p.trip_id} · ${p.routes.length} araç · plan ${p.total_minutes} dk`;
+  renderDelivered();
+}
+
+// Harita alanı boyut değiştirirse (panel açılıp kapanınca) yeniden ortala
+function fitPlan() {
+  if (!plan) return;
+  map.invalidateSize();
+  map.fitBounds(L.latLngBounds([plan.depot, ...plan.stops]).pad(0.15));
+}
+new ResizeObserver(() => { const z = map.getZoom(); map.invalidateSize(); if (z < 5) fitPlan(); }).observe($("map"));
+
+function renderDelivered() {
+  if (plan) $("delivered").textContent = `${delivered.size} / ${plan.stops.length}`;
+}
+
+const vehState = {};
+function onLocation(e) {
+  if (plan && e.trip_id !== plan.trip_id) return;
+  const ll = [e.lat, e.lon];
+  if (!cars[e.vehicle]) {
+    cars[e.vehicle] = L.marker(ll, { icon: divIcon(e.vehicle, "car", 24), zIndexOffset: 1000 }).addTo(map);
+    cars[e.vehicle].getElement().firstChild.style.background = color(e.vehicle);
+  } else {
+    cars[e.vehicle].setLatLng(ll);
+  }
+  if (!trails[e.vehicle]) trails[e.vehicle] = L.polyline([ll], { color: color(e.vehicle), weight: 5, opacity: .9 }).addTo(map);
+  else if (e.status !== "done" || trails[e.vehicle].getLatLngs().length < 2) trails[e.vehicle].addLatLng(ll);
+  vehState[e.vehicle] = e;
+  $("clock").textContent = e.sim_time.slice(11, 16);
+  renderVehicles();
+}
+
+function renderVehicles() {
+  $("vehList").innerHTML = Object.values(vehState).sort((a, b) => a.vehicle - b.vehicle).map(v => `
+    <div class="veh"><span class="dot" style="background:${color(v.vehicle)}"></span>
+      <span>Araç ${v.vehicle}: ${v.status === "done" ? "depoda, tamamlandı" : `→ ${v.next_stop === 0 ? "depo" : "durak " + v.next_stop}`}</span>
+      <span class="t">${v.status === "done" ? "" : v.speed_kmh + " km/sa"}</span></div>`).join("");
+}
+
+function onDelivery(e) {
+  if (plan && e.trip_id !== plan.trip_id) return;
+  delivered.add(e.stop);
+  stopMarkers[e.stop]?.setIcon(divIcon(e.stop, "pin done", 24));
+  renderDelivered();
+  log(`${e.sim_time.slice(11, 16)}  delivery-events  araç ${e.vehicle} → durak ${e.stop} teslim`, "d");
+}
+
+let lastLocLog = 0;
+function onEvent(e) {
+  eventCount++;
+  if (e.type === "plan") { Object.keys(vehState).forEach(k => delete vehState[k]); drawPlan({ ...e, delivered: [] }); log(`route-plans  yeni sefer ${e.trip_id}`, "p"); }
+  else if (e.type === "location") {
+    onLocation(e);
+    if (performance.now() - lastLocLog > 1500) { lastLocLog = performance.now(); log(`${e.sim_time.slice(11, 16)}  vehicle-locations  araç ${e.vehicle} (${e.lat.toFixed(4)}, ${e.lon.toFixed(4)}) ${e.speed_kmh} km/sa`); }
+  }
+  else if (e.type === "delivery") onDelivery(e);
+}
+
+// saniyedeki olay sayısı
+setInterval(() => { $("rate").textContent = eventCount; eventCount = 0; }, 1000);
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => { $("conn").classList.add("on"); $("connText").textContent = "Canlı bağlantı"; };
+  ws.onmessage = (m) => onEvent(JSON.parse(m.data));
+  ws.onclose = () => { $("conn").classList.remove("on"); $("connText").textContent = "Bağlantı koptu, yeniden deneniyor…"; setTimeout(connect, 2000); };
+}
+
+// Sayfa açılınca: son plan ve araçların son konumu (Redis) yüklenir, sonra canlı akış başlar
+(async () => {
+  try {
+    const p = await (await fetch("/api/plan")).json();
+    if (p) {
+      drawPlan(p);
+      // Araçların şu ana kadar izlediği yol: PostgreSQL'deki konum geçmişi
+      for (const r of p.routes) {
+        const track = await (await fetch(`/api/trips/${p.trip_id}/track/${r.vehicle}`)).json();
+        if (track.length) trails[r.vehicle] = L.polyline(track.map(t => [t.lat, t.lon]), { color: color(r.vehicle), weight: 5, opacity: .9 }).addTo(map);
+      }
+      // Son konumlar: Redis
+      (await (await fetch("/api/vehicles")).json()).filter(v => v.trip_id === p.trip_id).forEach(onLocation);
+    }
+  } catch (e) { console.error(e); }
+  connect();
+})();
+</script>
+</body>
+</html>

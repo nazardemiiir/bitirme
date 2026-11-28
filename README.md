@@ -27,6 +27,10 @@ pip install -r requirements.txt
 jupyter notebook 01_eda_ve_eta_modeli.ipynb   # modeli eğitir -> models/
 python prepare_roadnet.py                     # Manhattan yol ağını indirir -> data/
 python run_ai.py                              # http://127.0.0.1:8000 (harita), /docs (API)
+
+docker compose up -d                          # Kafka, PostgreSQL, Redis (+ Kafka UI: http://localhost:8080)
+python run_telemetry.py                       # http://127.0.0.1:8001 (canlı filo takibi)
+python run_simulator.py --speed 120           # araçları başlatır, konumları Kafka'ya yollar
 ```
 
 Veri seti: [Kaggle – New York City Taxi Trip Duration](https://www.kaggle.com/c/nyc-taxi-trip-duration) (`train.zip`). Veri dosyası boyutu nedeniyle repoya eklenmemiştir.
@@ -39,6 +43,12 @@ ml/features.py               Model özellikleri (notebook ile aynı)
 ml/roadnet.py                OSM yol ağı, Dijkstra güzergâhı, kaza/kapalı yol desteği
 services/ai/main.py          FastAPI AI servisi: /predict-eta, /optimize-routes, /reroute
 services/ai/static/index.html  Leaflet canlı harita, simülasyon, kaza ekleme
+services/simulator/sim.py    Araç GPS simülatörü (Kafka producer)
+services/telemetry/main.py   Telemetri servisi: Kafka consumer → Redis + PostgreSQL + WebSocket
+services/telemetry/static/live.html  Canlı filo takibi haritası
+services/events.py           Kafka topic adları ve bağlantı ayarları
+docker-compose.yml           Kafka, Kafka UI, PostgreSQL, Redis
+infra_check.py               Altyapı bağlantı testi
 prepare_roadnet.py           Yol ağını bir kez indirir
 run_ai.py                    Servisi başlatır
 requirements.txt             Python paketleri
@@ -49,6 +59,16 @@ requirements.txt             Python paketleri
 - `POST /predict-eta` — iki nokta arası süre tahmini (XGBoost)
 - `POST /optimize-routes` — çok araçlı rota planı (OR-Tools) + greedy karşılaştırması, gerçek sokak güzergâhı
 - `POST /reroute` — kaza sonrası araçların o anki konumundan yeniden rotalama
+
+## Gerçek zamanlı veri akışı
+
+```
+Simülatör ──► Kafka ──► Telemetri servisi ──► Redis (son konum)
+ (GPS)      topics:                       ├──► PostgreSQL (geçmiş, teslimatlar, seferler)
+            route-plans                   └──► WebSocket ──► Canlı harita
+            vehicle-locations
+            delivery-events
+```
 
 ## Teknolojiler
 
