@@ -5,6 +5,8 @@ Akış:
   2. Plan Kafka'daki 'route-plans' topic'ine yazılır.
   3. Araçlar sokak güzergâhı boyunca, XGBoost'un tahmin ettiği sürelerle ilerletilir;
      her adımda konum 'vehicle-locations' topic'ine, teslimatlar 'delivery-events'e yazılır.
+  4. Kaza olursa Routing servisinin 'route-updates' topic'ine yazdığı yeni rotalar dinlenir;
+     araçlar o anki konumlarından yeni rotaya geçer.
 
 Gerçek sistemde bu dosyanın yerini araçlardaki GPS cihazları / şoför uygulaması alır.
 """
@@ -16,9 +18,10 @@ import uuid
 from datetime import datetime, timedelta
 
 import requests
-from kafka import KafkaProducer
+from kafka import KafkaConsumer, KafkaProducer
 
-from services.events import KAFKA_BOOTSTRAP, TOPIC_DELIVERIES, TOPIC_LOCATIONS, TOPIC_PLANS
+from services.events import (KAFKA_BOOTSTRAP, TOPIC_DELIVERIES, TOPIC_INCIDENTS, TOPIC_LOCATIONS,
+                             TOPIC_PLANS, TOPIC_ROUTE_UPDATES)
 
 # Örnek senaryo: Manhattan'da 1 depo + 10 teslimat noktası (haritadaki "Örnek senaryo" ile aynı)
 SAMPLE_DEPOT = [40.7505, -73.9934]
@@ -76,6 +79,46 @@ def build_vehicles(plan, points):
     return vehicles
 
 
+def point_ahead(vehicles, sim_t, meters=600):
+    """Hareket hâlindeki ilk aracın yaklaşık `meters` önündeki yol noktası (demo kazası için)."""
+    for v in vehicles:
+        for leg in v["legs"]:
+            if leg.start <= sim_t < leg.end:
+                frac = (sim_t - leg.start) / leg.minutes
+                target = leg.cum[-1] * frac + meters
+                if target <= leg.cum[-1] * 0.95:
+                    return v["vehicle"], leg.position(target / leg.cum[-1])
+                break
+    return None, None
+
+
+def apply_reroute(update, vehicles, points, departure, delivered):
+    """Routing servisinden gelen yeni rotaları araçlara uygular.
+
+    Yeni rota, konumların alındığı simülasyon anından (update['sim_time']) başlar;
+    böylece hesaplama süresince geçen zaman da hesaba katılmış olur.
+    """
+    t_r = (datetime.fromisoformat(update["sim_time"]) - departure).total_seconds() / 60
+    by_id = {v["vehicle"]: v for v in vehicles}
+    for rt in update["routes"]:
+        if not rt.get("legs"):
+            continue
+        t, legs = t_r, []
+        for lg in rt["legs"]:
+            a = rt["start"] if lg["from_stop"] == -1 else points[lg["from_stop"]]
+            b = points[lg["to_stop"]]
+            leg = Leg(lg["to_stop"], lg["minutes"], lg.get("path") or [a, b], t)
+            if leg.to in delivered:          # bu arada teslim edilmişse tekrar sayma
+                leg.to = 0
+            legs.append(leg)
+            t = leg.end
+        if rt["vehicle"] in by_id:
+            by_id[rt["vehicle"]]["legs"], by_id[rt["vehicle"]]["end"] = legs, t
+        else:
+            vehicles.append({"vehicle": rt["vehicle"], "legs": legs, "end": t})
+    return max(v["end"] for v in vehicles)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Araç GPS simülatörü (Kafka producer)")
     ap.add_argument("--vehicles", type=int, default=3)
@@ -83,6 +126,8 @@ def main():
     ap.add_argument("--speed", type=float, default=60, help="60 = gerçek 1 saniye, simülasyonda 1 dakika")
     ap.add_argument("--tick", type=float, default=0.5, help="konum gönderme aralığı (gerçek saniye)")
     ap.add_argument("--ai", default="http://127.0.0.1:8000")
+    ap.add_argument("--incident-at", type=float, default=None, metavar="DAKIKA",
+                    help="demo: seferin bu dakikasında bir aracın önüne otomatik kaza ekler (ör. 8)")
     args = ap.parse_args()
 
     print("1) AI servisinden rota planı isteniyor...")
@@ -107,6 +152,11 @@ def main():
         producer.send(topic, value=json.dumps(event).encode("utf-8"),
                       key=str(key).encode() if key is not None else None)
 
+    # Routing servisinin yeni rotalarını dinle (her simülatör kendi grubunda, en son mesajdan başlar)
+    updates = KafkaConsumer(TOPIC_ROUTE_UPDATES, bootstrap_servers=KAFKA_BOOTSTRAP,
+                            group_id=f"simulator-{trip_id}", auto_offset_reset="latest")
+    updates.poll(timeout_ms=1000)   # bağlantıyı ve partition atamasını şimdi yap
+
     send(TOPIC_PLANS, {
         "type": "plan", "trip_id": trip_id, "departure": args.departure,
         "depot": SAMPLE_DEPOT, "stops": SAMPLE_STOPS,
@@ -120,8 +170,25 @@ def main():
     end = max(v["end"] for v in vehicles)
     print(f"2) Simülasyon başladı (×{args.speed:g}). Haritayı izle: http://127.0.0.1:8001")
 
-    sim_t, sent = 0.0, 0
+    sim_t, sent, delivered = 0.0, 0, set()
+    incident_sent = args.incident_at is None
     while True:
+        if not incident_sent and sim_t >= args.incident_at:
+            vid, pt = point_ahead(vehicles, sim_t)
+            if pt:
+                incident_sent = True
+                now = departure + timedelta(minutes=sim_t)
+                send(TOPIC_INCIDENTS, {"type": "incident", "trip_id": trip_id, "lat": round(pt[0], 6),
+                                       "lon": round(pt[1], 6), "radius_m": 300,
+                                       "sim_time": now.isoformat(timespec="seconds")}, key=trip_id)
+                print(f"   {now:%H:%M}  ⚠ Demo kazası: araç {vid} önündeki yola kaza eklendi → Kafka [incidents]")
+        for records in updates.poll(timeout_ms=0).values():
+            for rec in records:
+                upd = json.loads(rec.value)
+                if upd.get("trip_id") == trip_id and upd.get("type") == "reroute":
+                    end = apply_reroute(upd, vehicles, points, departure, delivered)
+                    print(f"   ⚠ Kaza: yeni rotalar alındı ({upd['blocked_road_segments']} yol kapalı), "
+                          f"araçlar yeni güzergâha geçti")
         now = departure + timedelta(minutes=sim_t)
         for v in vehicles:
             pos, speed, next_stop, status = v["legs"][-1].path[-1], 0.0, None, "done"
@@ -130,6 +197,7 @@ def main():
                     if not leg.done:
                         leg.done = True
                         if leg.to != 0:
+                            delivered.add(leg.to)
                             send(TOPIC_DELIVERIES, {"type": "delivery", "trip_id": trip_id, "vehicle": v["vehicle"],
                                                     "stop": leg.to, "sim_time": now.isoformat(timespec="seconds"),
                                                     "planned_minute": round(leg.end, 1)}, key=v["vehicle"])
@@ -151,6 +219,7 @@ def main():
 
     producer.flush()
     producer.close()
+    updates.close()
     print(f"3) Bitti: {sent} konum olayı Kafka'ya gönderildi.")
 
 

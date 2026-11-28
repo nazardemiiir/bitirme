@@ -29,8 +29,9 @@ python prepare_roadnet.py                     # Manhattan yol ağını indirir -
 python run_ai.py                              # http://127.0.0.1:8000 (harita), /docs (API)
 
 docker compose up -d                          # Kafka, PostgreSQL, Redis (+ Kafka UI: http://localhost:8080)
-python run_telemetry.py                       # http://127.0.0.1:8001 (canlı filo takibi)
-python run_simulator.py --speed 120           # araçları başlatır, konumları Kafka'ya yollar
+python run_all.py                             # AI + Telemetri + Routing servisleri (canlı harita: http://127.0.0.1:8001)
+python run_simulator.py --speed 60            # (ikinci terminal) araçları başlatır
+python run_simulator.py --speed 20 --incident-at 8   # demo: 8. dakikada otomatik kaza
 ```
 
 Veri seti: [Kaggle – New York City Taxi Trip Duration](https://www.kaggle.com/c/nyc-taxi-trip-duration) (`train.zip`). Veri dosyası boyutu nedeniyle repoya eklenmemiştir.
@@ -46,7 +47,9 @@ services/ai/static/index.html  Leaflet canlı harita, simülasyon, kaza ekleme
 services/simulator/sim.py    Araç GPS simülatörü (Kafka producer)
 services/telemetry/main.py   Telemetri servisi: Kafka consumer → Redis + PostgreSQL + WebSocket
 services/telemetry/static/live.html  Canlı filo takibi haritası
+services/routing/worker.py   Routing servisi: kaza bildirimlerini dinler, filoyu yeniden rotalar
 services/events.py           Kafka topic adları ve bağlantı ayarları
+run_all.py                   AI, Telemetri ve Routing servislerini birlikte başlatır
 docker-compose.yml           Kafka, Kafka UI, PostgreSQL, Redis
 infra_check.py               Altyapı bağlantı testi
 prepare_roadnet.py           Yol ağını bir kez indirir
@@ -68,6 +71,11 @@ Simülatör ──► Kafka ──► Telemetri servisi ──► Redis (son kon
             route-plans                   └──► WebSocket ──► Canlı harita
             vehicle-locations
             delivery-events
+
+Kaza:  Harita ──► Kafka [incidents] ──► Routing servisi ──► AI /reroute (OR-Tools, kapalı yollar)
+                                               │
+                                     Kafka [route-updates] ──► Simülatör (araçlar yeni rotaya geçer)
+                                                           └─► Telemetri (PostgreSQL + harita)
 ```
 
 ## Teknolojiler

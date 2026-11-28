@@ -1,6 +1,6 @@
 """Telemetry Service: araç konumlarını Kafka'dan okur, saklar ve haritaya canlı yayınlar.
 
-  Kafka (vehicle-locations, delivery-events, route-plans)
+  Kafka (route-plans, vehicle-locations, delivery-events, incidents, route-updates)
         │  arka planda çalışan consumer
         ▼
   Redis       → her aracın SON konumu (anlık sorgu için, çok hızlı)
@@ -17,13 +17,14 @@ from pathlib import Path
 
 import psycopg
 import redis
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from kafka import KafkaConsumer
+from kafka import KafkaConsumer, KafkaProducer
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, Field
 
 from services.events import (ALL_TOPICS, KAFKA_BOOTSTRAP, POSTGRES_URL, REDIS_HOST, REDIS_PORT,
-                             TOPIC_DELIVERIES, TOPIC_LOCATIONS, TOPIC_PLANS)
+                             TOPIC_INCIDENTS)
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -56,6 +57,27 @@ CREATE TABLE IF NOT EXISTS deliveries (
     stop       INT,
     sim_time   TIMESTAMP,
     created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS incidents (
+    id         BIGSERIAL PRIMARY KEY,
+    trip_id    TEXT,
+    lat        DOUBLE PRECISION,
+    lon        DOUBLE PRECISION,
+    radius_m   REAL,
+    sim_time   TIMESTAMP,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS reroutes (
+    id               BIGSERIAL PRIMARY KEY,
+    trip_id          TEXT,
+    sim_time         TIMESTAMP,
+    remaining_stops  INT,
+    blocked_segments INT,
+    solve_seconds    REAL,
+    response_seconds REAL,
+    total_minutes    REAL,
+    routes           JSONB,
+    created_at       TIMESTAMPTZ DEFAULT now()
 );
 """
 
@@ -99,6 +121,19 @@ def store(event: dict, r: redis.Redis, pg: psycopg.Connection):
         r.sadd(f"delivered:{event['trip_id']}", event["stop"])
         pg.execute("INSERT INTO deliveries (trip_id, vehicle, stop, sim_time) VALUES (%s, %s, %s, %s)",
                    (event["trip_id"], event["vehicle"], event["stop"], event["sim_time"]))
+    elif kind == "incident":
+        pg.execute("INSERT INTO incidents (trip_id, lat, lon, radius_m, sim_time) VALUES (%s, %s, %s, %s, %s)",
+                   (event["trip_id"], event["lat"], event["lon"], event["radius_m"], event.get("sim_time")))
+        update_plan(r, event["trip_id"], lambda p: p.setdefault("incidents", []).append(
+            {"lat": event["lat"], "lon": event["lon"], "radius_m": event["radius_m"]}))
+    elif kind == "reroute":
+        pg.execute(
+            "INSERT INTO reroutes (trip_id, sim_time, remaining_stops, blocked_segments, solve_seconds,"
+            " response_seconds, total_minutes, routes) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (event["trip_id"], event["sim_time"], len(event["remaining_stops"]), event["blocked_road_segments"],
+             event["solve_seconds"], event["response_seconds"], event["total_minutes"], Jsonb(event["routes"])))
+        update_plan(r, event["trip_id"], lambda p: p.__setitem__(
+            "reroute", [{"vehicle": rt["vehicle"], "path": rt["path"]} for rt in event["routes"]]))
     elif kind == "plan":
         # yeni sefer: eski araç konumlarını temizle, planı sakla
         for key in r.scan_iter("vehicle:*"):
@@ -109,6 +144,16 @@ def store(event: dict, r: redis.Redis, pg: psycopg.Connection):
             " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (trip_id) DO NOTHING",
             (event["trip_id"], event["departure"], len(event["routes"]), len(event["stops"]),
              event["total_minutes"], Jsonb(event)))
+
+
+def update_plan(r: redis.Redis, trip_id: str, change):
+    """Redis'teki son planı günceller (sayfa yenilenince kazalar ve yeni rotalar da görünsün)."""
+    raw = r.get("plan:latest")
+    if raw:
+        plan = json.loads(raw)
+        if plan["trip_id"] == trip_id:
+            change(plan)
+            r.set("plan:latest", json.dumps(plan))
 
 
 def consume_forever(loop: asyncio.AbstractEventLoop, stop: threading.Event):
@@ -137,16 +182,26 @@ def consume_forever(loop: asyncio.AbstractEventLoop, stop: threading.Event):
 async def lifespan(app: FastAPI):
     with psycopg.connect(POSTGRES_URL, autocommit=True) as pg:
         pg.execute(SCHEMA)
+    global producer
+    producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP)
     stop = threading.Event()
     worker = threading.Thread(target=consume_forever, args=(asyncio.get_running_loop(), stop), daemon=True)
     worker.start()
     yield
     stop.set()
     worker.join(timeout=3)
+    producer.close()
 
 
 app = FastAPI(title="Rota Optimizasyonu – Telemetry Service", version="0.1.0", lifespan=lifespan)
 rds = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+producer: KafkaProducer | None = None
+
+
+class IncidentIn(BaseModel):
+    lat: float = Field(..., ge=40.49, le=40.92)
+    lon: float = Field(..., ge=-74.27, le=-73.68)
+    radius_m: float = Field(300, ge=50, le=2000)
 
 
 # ---------------- Uç noktalar ----------------
@@ -172,6 +227,31 @@ def latest_plan():
     return plan
 
 
+@app.post("/api/incidents")
+def report_incident(inc: IncidentIn):
+    """Haritadan bildirilen kazayı Kafka'ya yazar; Routing servisi bunu dinleyip yeniden rotalar."""
+    raw = rds.get("plan:latest")
+    if not raw:
+        raise HTTPException(status_code=400, detail="Aktif sefer yok; önce simülatörü başlat.")
+    trip_id = json.loads(raw)["trip_id"]
+    times = [rds.hget(k, "sim_time") for k in rds.scan_iter("vehicle:*")]
+    event = {"type": "incident", "trip_id": trip_id, "lat": inc.lat, "lon": inc.lon,
+             "radius_m": inc.radius_m, "sim_time": max((t for t in times if t), default=None)}
+    producer.send(TOPIC_INCIDENTS, value=json.dumps(event).encode("utf-8"), key=trip_id.encode())
+    producer.flush()
+    return {"status": "published", "topic": TOPIC_INCIDENTS, "event": event}
+
+
+@app.get("/api/trips/{trip_id}/reroutes")
+def reroutes(trip_id: str):
+    """Bir seferdeki kazalar ve yeniden rotalama kayıtları."""
+    with psycopg.connect(POSTGRES_URL) as pg:
+        rows = pg.execute("SELECT sim_time, remaining_stops, blocked_segments, solve_seconds, response_seconds,"
+                          " total_minutes FROM reroutes WHERE trip_id = %s ORDER BY id", (trip_id,)).fetchall()
+    cols = ["sim_time", "remaining_stops", "blocked_segments", "solve_seconds", "response_seconds", "total_minutes"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
 @app.get("/api/vehicles")
 def vehicles():
     """Her aracın son konumu — Redis'ten okunur."""
@@ -192,9 +272,11 @@ def trips(limit: int = 10):
         rows = pg.execute("""
             SELECT t.trip_id, t.departure, t.num_vehicles, t.num_stops, t.total_minutes,
                    (SELECT count(*) FROM deliveries d WHERE d.trip_id = t.trip_id) AS delivered,
-                   (SELECT count(*) FROM vehicle_positions p WHERE p.trip_id = t.trip_id) AS positions
+                   (SELECT count(*) FROM vehicle_positions p WHERE p.trip_id = t.trip_id) AS positions,
+                   (SELECT count(*) FROM reroutes x WHERE x.trip_id = t.trip_id) AS reroutes
             FROM trips t ORDER BY t.created_at DESC LIMIT %s""", (limit,)).fetchall()
-    cols = ["trip_id", "departure", "num_vehicles", "num_stops", "total_minutes", "delivered", "positions"]
+    cols = ["trip_id", "departure", "num_vehicles", "num_stops", "total_minutes", "delivered", "positions",
+            "reroutes"]
     return [dict(zip(cols, r)) for r in rows]
 
 
