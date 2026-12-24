@@ -37,6 +37,13 @@
   button { font:inherit; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:#fff; cursor:pointer; }
   button:hover { background:#f2f4f7; }
   #incidentBtn.on { background:#fef3f2; border-color:var(--bad); color:var(--bad); font-weight:600; }
+  #orderBtn.on, #deliveryBtn.on { background:#eff6ff; border-color:#1f6feb; color:#1f6feb; font-weight:600; }
+  .deferred { width:24px; height:24px; border-radius:50%; background:#e5e7eb; border:2px dashed #6b7280; color:#374151; display:grid; place-items:center; font-size:11px; font-weight:700; }
+  .log .ok { color:#4ade80; } .log .nd { color:#9ca3af; }
+  .btns { display:flex; gap:8px; flex-wrap:wrap; } .btns button { flex:1 1 140px; }
+  .neworder { width:26px; height:26px; border-radius:50%; background:#f59e0b; color:#fff; display:grid; place-items:center; font-size:15px; font-weight:700; box-shadow:0 1px 4px rgba(0,0,0,.4); }
+  .pin.new { border-color:#f59e0b; color:#b45309; }
+  .log .o { color:#93c5fd; }
   .crash { width:26px; height:26px; border-radius:50%; background:var(--bad); color:#fff; display:grid; place-items:center; font-size:14px; font-weight:700; box-shadow:0 1px 4px rgba(0,0,0,.4); }
   .log .x { color:#f87171; } .log .r { color:#fbbf24; }
   .car { width:24px; height:24px; border-radius:6px; border:2px solid #fff; color:#fff; display:grid; place-items:center; font-size:11px; font-weight:700; box-shadow:0 1px 4px rgba(0,0,0,.45); }
@@ -58,12 +65,17 @@
       <div class="sub" id="tripId"></div>
       <div class="clock" id="clock">--:--</div>
       <div class="stats" style="margin-top:10px">
-        <div class="stat"><div class="v" id="delivered">0 / 0</div><div class="k">Teslimat</div></div>
+        <div class="stat"><div class="v" id="delivered">0 / 0</div><div class="k">Tamamlanan durak</div></div>
         <div class="stat"><div class="v" id="rate">0</div><div class="k">Olay / saniye</div></div>
       </div>
     </div>
 
-    <button type="button" id="incidentBtn" hidden>⚠ Kaza bildir</button>
+    <div class="btns" id="actions" hidden>
+      <button type="button" id="incidentBtn">⚠ Kaza bildir</button>
+      <button type="button" id="orderBtn">📦 Alım talebi</button>
+      <button type="button" id="deliveryBtn">🚚 Teslimat siparişi</button>
+    </div>
+    <div class="sub" id="orderStats" hidden></div>
 
     <div class="list" id="vehList"></div>
 
@@ -85,7 +97,7 @@ const map = L.map("map").setView([40.755, -73.98], 13);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap katkıcıları" }).addTo(map);
 
 let plan = null, layers = [], stopMarkers = {}, cars = {}, trails = {}, delivered = new Set(), eventCount = 0;
-let rerouteLayers = [], incidentMode = false;
+let rerouteLayers = [], incidentMode = false, orderMode = null, pendingOrders = [], orderCount = { today: 0, next_day: 0 };
 
 function divIcon(html, cls, size) { return L.divIcon({ html: `<div class="${cls}">${html}</div>`, className: "", iconSize: [size, size], iconAnchor: [size / 2, size / 2] }); }
 
@@ -101,28 +113,54 @@ function drawPlan(p) {
   Object.values(cars).forEach(m => map.removeLayer(m)); cars = {};
   Object.values(trails).forEach(t => map.removeLayer(t)); trails = {};
   plan = p; delivered = new Set(p.delivered || []);
+  incidentLayers = {}; phoneCars = new Set();
   layers.push(L.marker(p.depot, { icon: divIcon("D", "depot", 28) }).addTo(map));
-  p.stops.forEach((s, i) => {
-    const m = L.marker(s, { icon: divIcon(i + 1, "pin" + (delivered.has(i + 1) ? " done" : ""), 24) }).addTo(map);
-    stopMarkers[i + 1] = m; layers.push(m);
-  });
+  p.stops.forEach((s, i) => addStopMarker(s, i + 1, i + 1 > (p.base_stops || p.stops.length)));
   p.routes.forEach(r => {
     if (!r.path || r.stop_order.length <= 2) return;
     layers.push(L.polyline(r.path, { color: color(r.vehicle), weight: 4, opacity: .35 }).addTo(map));
   });
   (p.incidents || []).forEach(drawIncident);
+  orderCount = { today: Math.max(0, p.stops.length - (p.base_stops || p.stops.length)), next_day: (p.deferred || []).length };
+  (p.deferred || []).forEach(drawDeferred);
+  renderOrderStats();
   if (p.reroute) drawReroute(p.reroute);
-  $("incidentBtn").hidden = false;
+  $("actions").hidden = false;
   fitPlan();
   $("empty").hidden = true; $("tripBox").hidden = false;
   $("tripId").textContent = `Sefer ${p.trip_id} · ${p.routes.length} araç · plan ${p.total_minutes} dk`;
   renderDelivered();
 }
 
-// ---------- Kaza ve yeniden rotalama ----------
+function addStopMarker(s, n, isNew) {
+  if (stopMarkers[n]) return;
+  const m = L.marker(s, { icon: divIcon(n, "pin" + (delivered.has(n) ? " done" : isNew ? " new" : ""), 24) }).addTo(map);
+  stopMarkers[n] = m; layers.push(m);
+}
+
+// ---------- Kaza, yeni sipariş ve yeniden rotalama ----------
+let incidentLayers = {}, phoneCars = new Set();
 function drawIncident(i) {
-  layers.push(L.circle([i.lat, i.lon], { radius: i.radius_m, color: "#b42318", fillColor: "#f04438", fillOpacity: .25, weight: 2 }).addTo(map));
-  layers.push(L.marker([i.lat, i.lon], { icon: divIcon("!", "crash", 26), zIndexOffset: 900 }).addTo(map));
+  const c = L.circle([i.lat, i.lon], { radius: i.radius_m, color: "#b42318", fillColor: "#f04438", fillOpacity: .25, weight: 2 }).addTo(map);
+  const m = L.marker([i.lat, i.lon], { icon: divIcon("!", "crash", 26), zIndexOffset: 900 }).addTo(map);
+  const box = document.createElement("div");
+  box.innerHTML = `<b>Kapalı yol</b><br><button type="button" style="margin-top:6px;padding:6px 10px;cursor:pointer">🟢 Yol açıldı</button>`;
+  box.querySelector("button").onclick = async (ev) => {
+    ev.target.disabled = true; ev.target.textContent = "Gönderiliyor…";
+    await fetch("/api/incidents/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lat: i.lat, lon: i.lon }) });
+    map.closePopup();
+  };
+  m.bindPopup(box);
+  layers.push(c, m);
+  incidentLayers[`${i.lat},${i.lon}`] = [c, m];
+}
+
+function onIncidentRemoved(e) {
+  if (plan && e.trip_id !== plan.trip_id) return;
+  const key = `${e.incident.lat},${e.incident.lon}`;
+  (incidentLayers[key] || []).forEach(l => map.removeLayer(l));
+  delete incidentLayers[key];
+  log(`${(e.sim_time || "").slice(11, 16)}  route-updates  yol açıldı, kaza kaldırıldı (${e.incident_count} kaza kaldı) → rotalar yeniden hesaplanıyor…`, "ok");
 }
 
 function drawReroute(routes) {
@@ -133,21 +171,68 @@ function drawReroute(routes) {
   });
 }
 
-$("incidentBtn").onclick = () => {
-  incidentMode = !incidentMode;
+function setMode(which) {
+  const was = incidentMode ? "incident" : orderMode;
+  const now = which === was ? null : which;
+  incidentMode = now === "incident";
+  orderMode = now === "pickup" || now === "delivery" ? now : null;
   $("incidentBtn").classList.toggle("on", incidentMode);
-  $("incidentBtn").textContent = incidentMode ? "Haritada kaza noktasına tıkla… (iptal)" : "⚠ Kaza bildir";
-};
+  $("orderBtn").classList.toggle("on", orderMode === "pickup");
+  $("deliveryBtn").classList.toggle("on", orderMode === "delivery");
+  $("incidentBtn").textContent = incidentMode ? "Kaza noktasına tıkla… (iptal)" : "⚠ Kaza bildir";
+  $("orderBtn").textContent = orderMode === "pickup" ? "Alım adresine tıkla… (iptal)" : "📦 Alım talebi";
+  $("deliveryBtn").textContent = orderMode === "delivery" ? "Teslimat adresine tıkla… (iptal)" : "🚚 Teslimat siparişi";
+}
+$("incidentBtn").onclick = () => setMode("incident");
+$("orderBtn").onclick = () => setMode("pickup");
+$("deliveryBtn").onclick = () => setMode("delivery");
+
+function renderOrderStats() {
+  const n = orderCount.today + orderCount.next_day;
+  $("orderStats").hidden = !n;
+  $("orderStats").textContent = `Gün içi siparişler: ${orderCount.today} bugün yapılacak · ${orderCount.next_day} ertesi güne kaldı`;
+}
+function drawDeferred(o) {
+  const m = L.marker([o.lat, o.lon], { icon: divIcon("Y", "deferred", 24), zIndexOffset: 700 }).addTo(map);
+  m.bindTooltip(`Ertesi gün: ${o.reason}`);
+  layers.push(m);
+}
 
 map.on("click", async (e) => {
-  if (!incidentMode) return;
-  $("incidentBtn").click();
-  const res = await fetch("/api/incidents", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ lat: e.latlng.lat, lon: e.latlng.lng, radius_m: 300 }) });
+  if (!incidentMode && !orderMode) return;
+  const kind = orderMode, isOrder = !!orderMode;
+  setMode(incidentMode ? "incident" : orderMode);
+  const url = isOrder ? "/api/orders" : "/api/incidents";
+  const body = isOrder ? { lat: e.latlng.lat, lon: e.latlng.lng, kind } : { lat: e.latlng.lat, lon: e.latlng.lng, radius_m: 300 };
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const data = await res.json();
-  if (!res.ok) { log(`Kaza gönderilemedi: ${data.detail || res.status}`, "x"); return; }
-  log(`POST /api/incidents → Kafka [incidents]`, "x");
+  if (!res.ok) { log(`${isOrder ? "Sipariş" : "Kaza"} gönderilemedi: ${typeof data.detail === "string" ? data.detail : res.status}`, "x"); return; }
+  log(`POST ${url} → Kafka [${isOrder ? "new-orders" : "incidents"}]`, isOrder ? "o" : "x");
 });
+
+function onOrder(e) {
+  if (plan && e.trip_id !== plan.trip_id) return;
+  const m = L.marker([e.lat, e.lon], { icon: divIcon("+", "neworder", 26), zIndexOffset: 800 }).addTo(map);
+  m._key = `${e.lat},${e.lon}`; pendingOrders.push(m);
+  const what = e.kind === "delivery" ? "teslimat siparişi" : "alım talebi";
+  log(`${(e.sim_time || "").slice(11, 16)}  new-orders  ${what} (${e.lat.toFixed(4)}, ${e.lon.toFixed(4)}) → Routing servisi karar veriyor…`, "o");
+}
+
+function onDecision(e) {
+  if (plan && e.trip_id !== plan.trip_id) return;
+  const t = (e.sim_time || "").slice(11, 16);
+  if (e.decision === "next_day") {
+    const i = pendingOrders.findIndex(m => m._key === `${e.lat},${e.lon}`);
+    if (i >= 0) { map.removeLayer(pendingOrders[i]); pendingOrders.splice(i, 1); }
+    drawDeferred(e);
+    orderCount.next_day++;
+    log(`${t}  order-decisions  ERTESİ GÜN · ${e.reason}`, "nd");
+  } else {
+    orderCount.today++;
+    log(`${t}  order-decisions  BUGÜN · ${e.reason}`, "ok");
+  }
+  renderOrderStats();
+}
 
 function onIncident(e) {
   if (plan && e.trip_id !== plan.trip_id) return;
@@ -157,9 +242,20 @@ function onIncident(e) {
 
 function onReroute(e) {
   if (plan && e.trip_id !== plan.trip_id) return;
+  if (e.stops && plan) {                       // yeni siparişler: durak işaretlerini ekle
+    plan.base_stops = plan.base_stops || plan.stops.length;
+    plan.stops = e.stops;
+    e.stops.forEach((s, i) => addStopMarker(s, i + 1, i + 1 > plan.base_stops));
+    if (e.reason === "order") { pendingOrders.forEach(m => map.removeLayer(m)); pendingOrders = []; }
+    renderDelivered();
+  }
   drawReroute(e.routes);
   const lines = e.routes.map(r => `araç ${r.vehicle}: ${r.stop_order.filter(s => s > 0).join("→") || "depoya dönüş"}`).join(", ");
-  log(`${e.sim_time.slice(11, 16)}  route-updates  ${e.blocked_road_segments} yol kapalı, ${e.remaining_stops.length} durak ${e.response_seconds} sn'de yeniden dağıtıldı · ${lines}`, "r");
+  const why = e.reason === "order"
+    ? `yeni durak ${e.new_stop} → araç ${(e.routes.find(r => r.stop_order.includes(e.new_stop)) || {}).vehicle ?? "?"}`
+    : e.reason === "cleared" ? `yol açıldı, ${e.blocked_road_segments} yol hâlâ kapalı`
+    : `${e.blocked_road_segments} yol kapalı`;
+  log(`${e.sim_time.slice(11, 16)}  route-updates  ${why}, ${e.remaining_stops.length} durak ${e.response_seconds} sn'de yeniden rotalandı (her araç kendi paketleri) · ${lines}`, "r");
 }
 
 // Harita alanı boyut değiştirirse (panel açılıp kapanınca) yeniden ortala
@@ -184,6 +280,12 @@ function onLocation(e) {
   } else {
     cars[e.vehicle].setLatLng(ll);
   }
+  if ((e.source === "phone" || e.source === "manual") && !phoneCars.has(e.vehicle)) {
+    phoneCars.add(e.vehicle);
+    const label = e.source === "phone" ? "📱 Telefondan gerçek GPS" : "🖱 Sürücü sayfasından (elle)";
+    cars[e.vehicle].bindTooltip(label, { permanent: true, direction: "top", offset: [0, -12] });
+    log(`vehicle-locations  araç ${e.vehicle} artık Sürücü servisinden geliyor: ${label}`, "ok");
+  }
   if (!trails[e.vehicle]) trails[e.vehicle] = L.polyline([ll], { color: color(e.vehicle), weight: 5, opacity: .9 }).addTo(map);
   else if (e.status !== "done" || trails[e.vehicle].getLatLngs().length < 2) trails[e.vehicle].addLatLng(ll);
   vehState[e.vehicle] = e;
@@ -194,7 +296,7 @@ function onLocation(e) {
 function renderVehicles() {
   $("vehList").innerHTML = Object.values(vehState).sort((a, b) => a.vehicle - b.vehicle).map(v => `
     <div class="veh"><span class="dot" style="background:${color(v.vehicle)}"></span>
-      <span>Araç ${v.vehicle}: ${v.status === "done" ? "depoda, tamamlandı" : `→ ${v.next_stop === 0 ? "depo" : "durak " + v.next_stop}`}</span>
+      <span>Araç ${v.vehicle}${v.source === "manual" ? " 🖱" : v.source === "phone" || v.status === "waiting" ? " 📱" : ""}: ${v.status === "done" ? (v.source === "manual" || v.source === "phone" ? "durağı kalmadı, depoya dönmeli" : "depoda, tamamlandı") : v.status === "waiting" ? "Sürücü sayfasını bekliyor" : `→ ${v.next_stop === 0 ? "depo" : v.next_stop == null ? "—" : "durak " + v.next_stop}`}</span>
       <span class="t">${v.status === "done" ? "" : v.speed_kmh + " km/sa"}</span></div>`).join("");
 }
 
@@ -203,7 +305,8 @@ function onDelivery(e) {
   delivered.add(e.stop);
   stopMarkers[e.stop]?.setIcon(divIcon(e.stop, "pin done", 24));
   renderDelivered();
-  log(`${e.sim_time.slice(11, 16)}  delivery-events  araç ${e.vehicle} → durak ${e.stop} teslim`, "d");
+  const isPickup = plan && plan.base_stops && e.stop > plan.base_stops;
+  log(`${e.sim_time.slice(11, 16)}  delivery-events  araç ${e.vehicle} → durak ${e.stop} ${isPickup ? "paket alındı" : "teslim"}`, "d");
 }
 
 let lastLocLog = 0;
@@ -216,6 +319,10 @@ function onEvent(e) {
   }
   else if (e.type === "delivery") onDelivery(e);
   else if (e.type === "incident") onIncident(e);
+  else if (e.type === "incident_cleared") log(`${(e.sim_time || "").slice(11, 16)}  incidents  yol açıldı bildirimi → Routing servisi kontrol ediyor…`, "o");
+  else if (e.type === "incident_removed") onIncidentRemoved(e);
+  else if (e.type === "order") onOrder(e);
+  else if (e.type === "order_decision") onDecision(e);
   else if (e.type === "reroute") onReroute(e);
 }
 

@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#1f6feb">
+<title>Sürücü – Rota Optimizasyonu</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --ink:#1d2433; --muted:#667085; --line:#e4e7ec; --blue:#1f6feb; --green:#15803d; --red:#b42318; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; font-family:system-ui, "Segoe UI", sans-serif; color:var(--ink); background:#f5f6f8; }
+  .app { display:flex; flex-direction:column; height:100dvh; }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:10px 14px; display:flex; align-items:center; gap:10px; }
+  header h1 { font-size:16px; margin:0; flex:1; }
+  select { font-size:16px; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:#fff; }
+  .gps { font-size:12px; font-weight:600; padding:4px 9px; border-radius:999px; background:#fef3f2; color:var(--red); white-space:nowrap; }
+  .gps.on { background:#ecfdf3; color:var(--green); }
+  #map { flex:1; min-height:200px; }
+  .panel { background:#fff; border-top:1px solid var(--line); padding:12px 14px calc(12px + env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:10px; }
+  .next { display:flex; align-items:baseline; gap:8px; }
+  .next b { font-size:22px; }
+  .next span { color:var(--muted); font-size:14px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { font-size:17px; font-weight:600; border:0; border-radius:12px; padding:15px 10px; color:#fff; cursor:pointer; }
+  button:disabled { opacity:.45; }
+  #startBtn { background:var(--blue); }
+  #manualBtn { background:#475467; }
+  #followBtn { background:#7048e8; }
+  #followBtn.on { background:#fff; color:#7048e8; border:2px solid #7048e8; }
+  .target { width:18px; height:18px; border-radius:50%; border:3px dashed var(--blue); background:rgba(31,111,235,.15); }
+  #deliverBtn { background:var(--green); width:100%; font-size:19px; padding:18px; }
+  #closedBtn { background:var(--red); }
+  #openBtn { background:#fff; color:var(--green); border:2px solid var(--green); }
+  .plan { font-size:14px; color:var(--muted); }
+  .plan b { color:var(--ink); }
+  .plan .ok { color:var(--green); font-weight:700; }
+  .plan .nx { color:#fff; background:var(--blue); border-radius:6px; padding:1px 6px; font-weight:700; }
+  .note { font-size:12px; color:var(--muted); line-height:1.4; }
+  .toast { position:fixed; left:50%; top:64px; transform:translateX(-50%); background:#1d2433; color:#fff; padding:10px 16px; border-radius:10px; font-size:14px; z-index:2000; max-width:90vw; text-align:center; opacity:0; transition:opacity .2s; pointer-events:none; }
+  .toast.show { opacity:1; }
+  .me { width:22px; height:22px; border-radius:50%; background:var(--blue); border:3px solid #fff; box-shadow:0 0 0 2px var(--blue), 0 2px 6px rgba(0,0,0,.3); }
+  .pin { width:24px; height:24px; border-radius:50%; background:#fff; border:2px solid #475467; display:grid; place-items:center; font-size:11px; font-weight:700; }
+  .pin.next { background:var(--blue); border-color:var(--blue); color:#fff; transform:scale(1.25); }
+  .pin.done { background:#d1fadf; border-color:var(--green); color:var(--green); }
+  .crash { width:26px; height:26px; border-radius:50%; background:var(--red); color:#fff; display:grid; place-items:center; font-weight:800; border:2px solid #fff; }
+  .depot { width:26px; height:26px; border-radius:6px; background:#1d2433; color:#fff; display:grid; place-items:center; font-weight:700; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>📱 Sürücü</h1>
+    <select id="vehicle" aria-label="Araç"></select>
+    <span class="gps" id="gps">GPS kapalı</span>
+  </header>
+  <div id="map"></div>
+  <div class="panel">
+    <div class="next"><b id="nextStop">—</b><span id="nextInfo">Aracını seç ve Başlat'a bas</span></div>
+    <div class="plan" id="plan"></div>
+    <div class="row">
+      <button type="button" id="startBtn">▶ Telefon GPS'i</button>
+      <button type="button" id="manualBtn">🖱 Telefon yok</button>
+    </div>
+    <button type="button" id="deliverBtn" disabled>✅ Teslim edildi</button>
+    <button type="button" id="followBtn" hidden>🧭 Rotayı izle (sokaklardan otomatik git)</button>
+    <div class="row">
+      <button type="button" id="closedBtn" disabled>🚧 Yol kapalı</button>
+      <button type="button" id="openBtn" disabled>🟢 Yol açıldı</button>
+    </div>
+    <div class="note" id="note">Demo: plan New York'ta olduğu için telefonun hareketi (kaç metre, hangi yöne) New York'taki araca uygulanır.</div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const map = L.map("map", { zoomControl: false }).setView([40.7505, -73.9934], 15);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap" }).addTo(map);
+const icon = (html, cls, size) => L.divIcon({ html: `<div class="${cls}">${html}</div>`, className: "", iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+
+let vehicle = null, watchId = null, lastSent = 0, pending = null, follow = false, wakeLock = null;
+let toldStop = null, lastStatus = null, following = false, followIdx = null, followKey = "";
+let manual = false, target = null, targetMk = null, manualTimer = null, curPos = null;
+const MANUAL_SPEED = 15;    // m/sn (~54 km/sa): tıklanan noktaya doğru araç bu hızla ilerler
+let me = null, trail = null, overlay = L.layerGroup().addTo(map), lastStatusKey = "";
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `Hata ${res.status}`);
+  return data;
+}
+
+async function loadVehicles() {
+  try {
+    const d = await api("/api/vehicles");
+    const prev = $("vehicle").value;
+    $("vehicle").innerHTML = d.vehicles.map(v => `<option value="${v}">Araç ${v}</option>`).join("");
+    if (prev && d.vehicles.includes(+prev)) $("vehicle").value = prev;
+    vehicle = +$("vehicle").value;
+    refresh();
+  } catch (e) {
+    $("nextInfo").textContent = e.message;
+    setTimeout(loadVehicles, 3000);
+  }
+}
+$("vehicle").onchange = () => { vehicle = +$("vehicle").value; lastStatusKey = ""; refresh(); };
+
+function fitAll(s = lastStatus) {
+  map.invalidateSize();
+  if (s && s.my_stops.length) map.fitBounds(L.latLngBounds([s.depot, s.position, ...s.my_stops.map(x => x.pos)]), { padding: [40, 40] });
+}
+new ResizeObserver(() => fitAll()).observe($("map"));   // panel değişince harita küçülür: durakları yeniden sığdır
+
+// Kalan sokak rotası: aracın bulunduğu yerden itibaren (geçilen ve teslim edilen kısımlar çizilmez)
+let pathLine = null, pathFrom = 0, pathKey = "";
+function drawRemainingPath(s) {
+  if (!pathLine) pathLine = L.polyline([], { color: "#7048e8", weight: 5, opacity: .6 }).addTo(map);
+  if (s.path.length < 2 || !s.next_stop) { pathLine.setLatLngs([]); return; }
+  const key = s.path.length + ":" + s.path[0];
+  if (key !== pathKey) { pathKey = key; pathFrom = 0; }            // yeni rota geldi
+  const here = following && followKey === key && followIdx != null ? followIdx : nearestIdx(s.path, s.position, pathFrom);
+  pathFrom = Math.max(pathFrom, here);                              // geri gitme: geçilen yol bir daha çizilmez
+  pathLine.setLatLngs([s.position, ...s.path.slice(pathFrom + 1)]);
+}
+
+function render(s) {
+  lastStatus = s;
+  if (s.position) {
+    if (!me) { me = L.marker(s.position, { icon: icon("", "me", 22), zIndexOffset: 1000 }).addTo(map); trail = L.polyline([], { color: "#1f6feb", weight: 5 }).addTo(map); }
+    me.setLatLng(s.position);
+    if (!manual || !curPos) curPos = s.position.slice();
+    if (watchId !== null || manual) trail.addLatLng(s.position);
+    if (follow) map.panTo(s.position, { animate: true });
+  }
+  $("nextStop").textContent = s.next_stop ? `Durak ${s.next_stop}` : "Rota bitti";
+  $("nextInfo").textContent = s.next_stop
+    ? `${s.distance_m >= 1000 ? (s.distance_m / 1000).toFixed(1) + " km" : s.distance_m + " m"} · ${s.delivered}/${s.total_stops} tamamlandı`
+    : "Tüm duraklar tamamlandı, depoya dön";
+  const active = watchId !== null || manual;
+  $("deliverBtn").disabled = !active || !s.next_stop || !s.can_deliver;
+  $("deliverBtn").textContent = !s.next_stop ? "✅ Teslim edildi"
+    : s.can_deliver ? `✅ Durak ${s.next_stop}: Teslim edildi` : `✅ Teslim edildi (durağa ${s.distance_m} m)`;
+  drawRemainingPath(s);
+
+  $("plan").innerHTML = s.my_stops.length
+    ? "<b>Rotam:</b> " + s.my_stops.map(x => s.delivered_stops.includes(x.n) ? `<span class="ok">${x.n} ✓</span>`
+        : x.n === s.next_stop ? `<span class="nx">${x.n}</span>` : x.n).join(" → ") + " → depo"
+    : "<b>Rotam:</b> durak yok";
+  const key = JSON.stringify([s.route, s.next_stop, s.incidents, s.delivered_stops, s.path.length, s.path[0]]);
+  if (key === lastStatusKey) return;          // harita işaretlerini sadece değişince yeniden çiz
+  const first = lastStatusKey === "";
+  lastStatusKey = key;
+  overlay.clearLayers();
+  if (first) fitAll(s);
+  L.marker(s.depot, { icon: icon("D", "depot", 26) }).addTo(overlay);
+  s.my_stops.forEach(({ n, pos }) => {
+    const cls = s.delivered_stops.includes(n) ? " done" : n === s.next_stop ? " next" : "";
+    const mk = L.marker(pos, { icon: icon(n, "pin" + cls, 24), zIndexOffset: n === s.next_stop ? 500 : 0 }).addTo(overlay);
+    mk.bindTooltip(`Durak ${n}${n === s.next_stop ? " (sıradaki)" : ""}`);
+    mk.on("click", () => goTo(pos, n));          // "Telefon yok" modunda durağa tıkla → araç oraya gider
+  });
+  if (s.path.length < 2 && s.next_stop_pos) L.polyline([s.position, s.next_stop_pos], { color: "#1f6feb", weight: 2, dashArray: "6 6" }).addTo(overlay);
+  s.incidents.forEach(i => {
+    L.circle([i.lat, i.lon], { radius: i.radius_m, color: "#b42318", fillColor: "#f04438", fillOpacity: .25, weight: 2 }).addTo(overlay);
+    L.marker([i.lat, i.lon], { icon: icon("!", "crash", 26) }).addTo(overlay);
+  });
+}
+
+async function refresh() {
+  if (!vehicle) return;
+  try {
+    const s = await api(`/api/status/${vehicle}`);
+    render(s);
+  } catch (e) { $("nextInfo").textContent = e.message; }
+}
+setInterval(() => { if (Date.now() - lastSent > 2500) refresh(); }, 3000);
+
+const MAX_ACCURACY_M = 150;   // bundan belirsiz konumlar gönderilmez (bilgisayarın Wi-Fi konumu km'lerce sapabilir)
+let warnedAccuracy = false;
+function onFix(p) {
+  if (p.coords.accuracy > MAX_ACCURACY_M) {
+    $("gps").className = "gps"; $("gps").textContent = `GPS belirsiz ±${Math.round(p.coords.accuracy)} m`;
+    if (!warnedAccuracy) { warnedAccuracy = true; toast(`Konum çok belirsiz (±${Math.round(p.coords.accuracy)} m), gönderilmiyor. Telefon yoksa 🖱 Telefon yok modunu kullan.`); }
+    return;
+  }
+  $("gps").className = "gps on";
+  $("gps").textContent = `GPS ±${Math.round(p.coords.accuracy)} m`;
+  pending = { vehicle, lat: p.coords.latitude, lon: p.coords.longitude, accuracy_m: p.coords.accuracy,
+              speed_mps: p.coords.speed };
+  if (Date.now() - lastSent >= 2000) flush();     // en fazla 2 saniyede bir gönder (pil ve veri tasarrufu)
+}
+async function flush() {
+  if (!pending) return;
+  const body = pending; pending = null; lastSent = Date.now();
+  try { render(await api("/api/location", body)); }
+  catch (e) { toast(e.message); }
+}
+setInterval(() => { if (pending && Date.now() - lastSent >= 2000) flush(); }, 1000);
+
+function onGpsError(err) {
+  $("gps").className = "gps"; $("gps").textContent = "GPS hatası";
+  const msg = err.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından bu siteye konum izni ver."
+            : err.code === 3 ? "GPS sinyali bekleniyor… (açık alanda daha hızlı)" : "Konum alınamadı.";
+  toast(msg);
+}
+
+$("startBtn").onclick = async () => {
+  if (watchId !== null) {                       // durdur
+    navigator.geolocation.clearWatch(watchId); watchId = null;
+    $("startBtn").textContent = "▶ Başlat (GPS'i aç)"; $("gps").className = "gps"; $("gps").textContent = "GPS kapalı";
+    ["deliverBtn", "closedBtn", "openBtn"].forEach(id => $(id).disabled = true);
+    $("vehicle").disabled = false;
+    wakeLock?.release?.(); wakeLock = null;
+    return;
+  }
+  if (!window.isSecureContext || !navigator.geolocation) { toast("GPS için sayfa https:// ile açılmalı."); return; }
+  vehicle = +$("vehicle").value;
+  watchId = navigator.geolocation.watchPosition(onFix, onGpsError, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  $("startBtn").textContent = "■ Durdur"; $("vehicle").disabled = true; follow = true;
+  $("gps").textContent = "GPS aranıyor…";
+  ["closedBtn", "openBtn"].forEach(id => $(id).disabled = false);
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) { /* ekran açık tutulamadı */ }
+  toast(`Araç ${vehicle} için canlı konum başladı`);
+};
+
+// ---- Telefon yok modu: haritaya tıkla, araç oraya doğru sürülsün ----
+// ---- Rotayı izle: araç sokak rotası boyunca sıradaki durağa gider ----
+const dm = (a, b) => { const r = Math.PI / 180, dy = (b[0] - a[0]) * r * 6371000, dx = (b[1] - a[1]) * r * 6371000 * Math.cos(a[0] * r); return Math.hypot(dx, dy); };
+function nearestIdx(path, p, from = 0) {
+  let best = from, bd = Infinity;
+  for (let k = from; k < path.length; k++) { const d = dm(path[k], p); if (d < bd) { bd = d; best = k; } }
+  return best;
+}
+function stepFollow() {
+  const s = lastStatus;
+  if (!s || !s.next_stop_pos || s.path.length < 2 || !curPos) return;
+  const key = s.path.length + ":" + s.path[0];
+  if (key !== followKey) { followKey = key; followIdx = nearestIdx(s.path, curPos, key === pathKey ? pathFrom : 0); }   // yeni rota geldi
+  const stopIdx = nearestIdx(s.path, s.next_stop_pos, followIdx);
+  let left = MANUAL_SPEED;
+  while (left > 0 && followIdx < stopIdx) {
+    const nxt = s.path[followIdx + 1], d = dm(curPos, nxt);
+    if (d <= left) { curPos = nxt.slice(); followIdx++; left -= d; }
+    else { const f = left / d; curPos = [curPos[0] + (nxt[0] - curPos[0]) * f, curPos[1] + (nxt[1] - curPos[1]) * f]; left = 0; }
+  }
+  const arrived = followIdx >= stopIdx;
+  lastSent = Date.now();
+  api("/api/location", { vehicle, lat: curPos[0], lon: curPos[1], manual: true, speed_mps: arrived ? 0 : MANUAL_SPEED })
+    .then(render).catch(e => toast(e.message));
+  if (arrived && toldStop !== s.next_stop) { toldStop = s.next_stop; toast(`Durak ${s.next_stop}'e vardın → ✅ Teslim edildi'ye bas`); }
+}
+$("followBtn").onclick = () => {
+  following = !following; target = null;
+  if (targetMk) { map.removeLayer(targetMk); targetMk = null; }
+  $("followBtn").classList.toggle("on", following);
+  $("followBtn").textContent = following ? "⏸ Rotayı izlemeyi durdur" : "🧭 Rotayı izle (sokaklardan otomatik git)";
+  if (following) { followKey = ""; follow = true; toast("Araç mor rotayı izleyerek sıradaki durağa gidiyor"); }
+};
+
+function stepManual() {
+  if (!curPos || !target) return;
+  const R = 6371000, rad = Math.PI / 180;
+  const dy = (target[0] - curPos[0]) * rad * R;
+  const dx = (target[1] - curPos[1]) * rad * R * Math.cos(curPos[0] * rad);
+  const d = Math.hypot(dx, dy);
+  if (d <= MANUAL_SPEED) {
+    curPos = target.slice(); target = null; if (targetMk) { map.removeLayer(targetMk); targetMk = null; }
+    const ns = lastStatus && lastStatus.next_stop_pos;
+    if (ns && dm(curPos, ns) < 30) toast(`Durak ${lastStatus.next_stop}'e vardın → ✅ Teslim edildi'ye bas`);
+  }
+  else { const f = MANUAL_SPEED / d; curPos = [curPos[0] + (target[0] - curPos[0]) * f, curPos[1] + (target[1] - curPos[1]) * f]; }
+  lastSent = Date.now();
+  api("/api/location", { vehicle, lat: curPos[0], lon: curPos[1], manual: true, speed_mps: target ? MANUAL_SPEED : 0 })
+    .then(render).catch(e => toast(e.message));
+}
+$("manualBtn").onclick = async () => {
+  if (manual) {                                   // durdur
+    manual = false; clearInterval(manualTimer); target = null; following = false;
+    $("followBtn").hidden = true; $("followBtn").classList.remove("on");
+    $("followBtn").textContent = "🧭 Rotayı izle (sokaklardan otomatik git)";
+    if (targetMk) { map.removeLayer(targetMk); targetMk = null; }
+    $("manualBtn").textContent = "🖱 Telefon yok"; $("startBtn").disabled = false; $("vehicle").disabled = false;
+    $("gps").className = "gps"; $("gps").textContent = "GPS kapalı";
+    ["deliverBtn", "closedBtn", "openBtn"].forEach(id => $(id).disabled = true);
+    return;
+  }
+  vehicle = +$("vehicle").value;
+  let atDepot = false;
+  try {
+    let s = await api(`/api/status/${vehicle}`);
+    const mine = s.my_stops.map(x => x.n);
+    const startedDelivering = s.delivered_stops.some(n => mine.includes(n));
+    if (!startedDelivering && dm(s.position, s.depot) > 100) {
+      // henüz teslimat yapılmadıysa sefer depodan başlar (önceki denemeden ya da belirsiz GPS'ten kalan konumu sil)
+      s = await api("/api/location", { vehicle, lat: s.depot[0], lon: s.depot[1], manual: true, speed_mps: 0 });
+      atDepot = true;
+    }
+    curPos = s.position.slice(); pathFrom = 0; pathKey = ""; followKey = "";
+    if (trail) trail.setLatLngs([]);
+    render(s); fitAll(s);
+  } catch (e) { toast(e.message); return; }
+  manual = true;
+  manualTimer = setInterval(() => { if (target) stepManual(); else if (following) stepFollow(); }, 1000);
+  $("followBtn").hidden = false;
+  $("manualBtn").textContent = "■ Durdur"; $("startBtn").disabled = true; $("vehicle").disabled = true;
+  $("gps").className = "gps on"; $("gps").textContent = "🖱 Elle sürüş";
+  ["closedBtn", "openBtn"].forEach(id => $(id).disabled = false);
+  $("note").textContent = "Telefon yok modu: 🧭 Rotayı izle ile araç mor rotayı (sokakları) izler; ya da haritada bir yere tıklayıp oraya dümdüz sür. Konum yine Sürücü servisi → Kafka yolundan gider.";
+  toast(atDepot ? `Araç ${vehicle} sefer başlangıcına (depo) alındı. 🧭 Rotayı izle'ye bas ya da durağa tıkla`
+                : `Araç ${vehicle}: 🧭 Rotayı izle'ye bas ya da durağa tıkla`);
+};
+function goTo(pos, n) {
+  if (!manual) { toast("Önce 🖱 Telefon yok'a bas"); return; }
+  if (following) $("followBtn").click();
+  target = pos.slice(); follow = false;
+  if (targetMk) targetMk.setLatLng(target); else targetMk = L.marker(target, { icon: icon("", "target", 18) }).addTo(map);
+  toast(`Durak ${n}'e gidiliyor (dümdüz). Sokaklardan gitmek için 🧭 Rotayı izle`);
+  stepManual();
+}
+map.on("click", (e) => {
+  if (!manual) return;
+  target = [e.latlng.lat, e.latlng.lng]; follow = false;
+  if (following) $("followBtn").click();          // elle sürmeye geçildi
+  if (targetMk) targetMk.setLatLng(target); else targetMk = L.marker(target, { icon: icon("", "target", 18) }).addTo(map);
+  stepManual();
+});
+
+$("deliverBtn").onclick = async () => {
+  $("deliverBtn").disabled = true;
+  try { const d = await api("/api/deliver", { vehicle }); toast(`Durak ${d.delivered_stop} teslim edildi ✓`); render(d); }
+  catch (e) { toast(e.message); refresh(); }
+};
+$("closedBtn").onclick = async () => {
+  try { await api("/api/road-closed", { vehicle }); toast("Önündeki yol kapalı bildirildi → yeni rota hesaplanıyor"); setTimeout(refresh, 3000); setTimeout(refresh, 6000); }
+  catch (e) { toast(e.message); }
+};
+$("openBtn").onclick = async () => {
+  try { await api("/api/road-open", { vehicle }); toast("Yol açıldı bildirildi → en yakın kaza kaldırılıyor"); setTimeout(refresh, 4000); }
+  catch (e) { toast(e.message); }
+};
+map.on("dragstart", () => { follow = false; });
+map.on("dblclick", () => { follow = true; if (me) map.panTo(me.getLatLng()); });
+
+loadVehicles();
+</script>
+</body>
+</html>

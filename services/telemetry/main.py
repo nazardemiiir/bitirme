@@ -1,6 +1,6 @@
 """Telemetry Service: araç konumlarını Kafka'dan okur, saklar ve haritaya canlı yayınlar.
 
-  Kafka (route-plans, vehicle-locations, delivery-events, incidents, route-updates)
+  Kafka (route-plans, vehicle-locations, delivery-events, incidents, new-orders, order-decisions, route-updates)
         │  arka planda çalışan consumer
         ▼
   Redis       → her aracın SON konumu (anlık sorgu için, çok hızlı)
@@ -21,10 +21,12 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from kafka import KafkaConsumer, KafkaProducer
 from psycopg.types.json import Jsonb
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from services.events import (ALL_TOPICS, KAFKA_BOOTSTRAP, POSTGRES_URL, REDIS_HOST, REDIS_PORT,
-                             TOPIC_INCIDENTS)
+                             TOPIC_INCIDENTS, TOPIC_ORDERS)
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -67,6 +69,14 @@ CREATE TABLE IF NOT EXISTS incidents (
     sim_time   TIMESTAMP,
     created_at TIMESTAMPTZ DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS orders (
+    id         BIGSERIAL PRIMARY KEY,
+    trip_id    TEXT,
+    lat        DOUBLE PRECISION,
+    lon        DOUBLE PRECISION,
+    sim_time   TIMESTAMP,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS reroutes (
     id               BIGSERIAL PRIMARY KEY,
     trip_id          TEXT,
@@ -79,6 +89,16 @@ CREATE TABLE IF NOT EXISTS reroutes (
     routes           JSONB,
     created_at       TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS cleared_sim_time TIMESTAMP;
+ALTER TABLE vehicle_positions ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS kind TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS decision TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS extra_minutes REAL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vehicle INT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stop INT;
+ALTER TABLE reroutes ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE reroutes ADD COLUMN IF NOT EXISTS new_stop INT;
 """
 
 
@@ -113,10 +133,10 @@ def store(event: dict, r: redis.Redis, pg: psycopg.Connection):
             "sim_time": event["sim_time"],
         })
         pg.execute(
-            "INSERT INTO vehicle_positions (trip_id, vehicle, lat, lon, speed_kmh, status, sim_time)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO vehicle_positions (trip_id, vehicle, lat, lon, speed_kmh, status, sim_time, source)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
             (event["trip_id"], event["vehicle"], event["lat"], event["lon"],
-             event["speed_kmh"], event["status"], event["sim_time"]))
+             event["speed_kmh"], event["status"], event["sim_time"], event.get("source", "simulator")))
     elif kind == "delivery":
         r.sadd(f"delivered:{event['trip_id']}", event["stop"])
         pg.execute("INSERT INTO deliveries (trip_id, vehicle, stop, sim_time) VALUES (%s, %s, %s, %s)",
@@ -126,14 +146,46 @@ def store(event: dict, r: redis.Redis, pg: psycopg.Connection):
                    (event["trip_id"], event["lat"], event["lon"], event["radius_m"], event.get("sim_time")))
         update_plan(r, event["trip_id"], lambda p: p.setdefault("incidents", []).append(
             {"lat": event["lat"], "lon": event["lon"], "radius_m": event["radius_m"]}))
+    elif kind == "incident_removed":
+        # Yol açıldı: Routing servisinin kaldırdığı kaza
+        inc = event["incident"]
+        pg.execute("UPDATE incidents SET cleared_sim_time = %s WHERE id = (SELECT id FROM incidents"
+                   " WHERE trip_id = %s AND lat = %s AND lon = %s AND cleared_sim_time IS NULL ORDER BY id LIMIT 1)",
+                   (event.get("sim_time"), event["trip_id"], inc["lat"], inc["lon"]))
+
+        def drop(p):
+            lst = p.get("incidents", [])
+            for k, i in enumerate(lst):
+                if i["lat"] == inc["lat"] and i["lon"] == inc["lon"]:
+                    del lst[k]
+                    break
+        update_plan(r, event["trip_id"], drop)
+    elif kind == "order_decision":
+        # Dinamik sipariş kabulü: bugün mü (kabul), ertesi gün mü?
+        pg.execute(
+            "INSERT INTO orders (trip_id, lat, lon, sim_time, kind, decision, reason, extra_minutes, vehicle, stop)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (event["trip_id"], event["lat"], event["lon"], event.get("sim_time"), event["kind"],
+             event["decision"], event["reason"], event.get("extra_minutes"), event.get("vehicle"), event.get("stop")))
+        if event["decision"] == "next_day":
+            update_plan(r, event["trip_id"], lambda p: p.setdefault("deferred", []).append(
+                {"lat": event["lat"], "lon": event["lon"], "kind": event["kind"], "reason": event["reason"]}))
     elif kind == "reroute":
         pg.execute(
             "INSERT INTO reroutes (trip_id, sim_time, remaining_stops, blocked_segments, solve_seconds,"
-            " response_seconds, total_minutes, routes) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            " response_seconds, total_minutes, routes, reason, new_stop)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (event["trip_id"], event["sim_time"], len(event["remaining_stops"]), event["blocked_road_segments"],
-             event["solve_seconds"], event["response_seconds"], event["total_minutes"], Jsonb(event["routes"])))
-        update_plan(r, event["trip_id"], lambda p: p.__setitem__(
-            "reroute", [{"vehicle": rt["vehicle"], "path": rt["path"]} for rt in event["routes"]]))
+             event["solve_seconds"], event["response_seconds"], event["total_minutes"], Jsonb(event["routes"]),
+             event.get("reason"), event.get("new_stop")))
+
+        def apply(p):
+            p["reroute"] = [{"vehicle": rt["vehicle"], "path": rt["path"], "stop_order": rt["stop_order"]}
+                            for rt in event["routes"]]
+            if event.get("stops"):
+                p.setdefault("base_stops", len(p["stops"]))   # ilk plandaki durak sayısı
+                p["stops"] = event["stops"]        # yeni siparişler planın durak listesine eklenir
+        update_plan(r, event["trip_id"], apply)
     elif kind == "plan":
         # yeni sefer: eski araç konumlarını temizle, planı sakla
         for key in r.scan_iter("vehicle:*"):
@@ -204,6 +256,12 @@ class IncidentIn(BaseModel):
     radius_m: float = Field(300, ge=50, le=2000)
 
 
+class OrderIn(BaseModel):
+    lat: float = Field(..., ge=40.49, le=40.92)     # adres New York içinde olmalı
+    lon: float = Field(..., ge=-74.27, le=-73.68)
+    kind: Literal["pickup", "delivery"] = "pickup"   # alım talebi ya da teslimat siparişi
+
+
 # ---------------- Uç noktalar ----------------
 @app.get("/", include_in_schema=False)
 def live_page():
@@ -242,13 +300,60 @@ def report_incident(inc: IncidentIn):
     return {"status": "published", "topic": TOPIC_INCIDENTS, "event": event}
 
 
+class ClearIn(BaseModel):
+    lat: float
+    lon: float
+
+
+@app.post("/api/incidents/clear")
+def clear_incident(c: ClearIn):
+    """Yol açıldı: Routing servisi bu noktaya en yakın kazayı kaldırıp rotaları normale döndürür."""
+    raw = rds.get("plan:latest")
+    if not raw:
+        raise HTTPException(status_code=400, detail="Aktif sefer yok.")
+    trip_id = json.loads(raw)["trip_id"]
+    times = [rds.hget(k, "sim_time") for k in rds.scan_iter("vehicle:*")]
+    event = {"type": "incident_cleared", "trip_id": trip_id, "lat": c.lat, "lon": c.lon,
+             "sim_time": max((t for t in times if t), default=None)}
+    producer.send(TOPIC_INCIDENTS, value=json.dumps(event).encode("utf-8"), key=trip_id.encode())
+    producer.flush()
+    return {"status": "published", "topic": TOPIC_INCIDENTS, "event": event}
+
+
+@app.post("/api/orders")
+def new_order(order: OrderIn):
+    """Haritadan eklenen siparişi Kafka'ya yazar; Routing servisi bugün mü yarın mı karar verir."""
+    raw = rds.get("plan:latest")
+    if not raw:
+        raise HTTPException(status_code=400, detail="Aktif sefer yok; önce simülatörü başlat.")
+    trip_id = json.loads(raw)["trip_id"]
+    times = [rds.hget(k, "sim_time") for k in rds.scan_iter("vehicle:*")]
+    event = {"type": "order", "kind": order.kind, "trip_id": trip_id, "lat": order.lat, "lon": order.lon,
+             "sim_time": max((t for t in times if t), default=None)}
+    producer.send(TOPIC_ORDERS, value=json.dumps(event).encode("utf-8"), key=trip_id.encode())
+    producer.flush()
+    return {"status": "published", "topic": TOPIC_ORDERS, "event": event}
+
+
+@app.get("/api/trips/{trip_id}/orders")
+def trip_orders(trip_id: str):
+    """Bir seferdeki gün içi siparişler ve verilen kararlar (raporlama için)."""
+    with psycopg.connect(POSTGRES_URL) as pg:
+        rows = pg.execute("SELECT sim_time, kind, decision, reason, extra_minutes, vehicle, stop FROM orders"
+                          " WHERE trip_id = %s ORDER BY id", (trip_id,)).fetchall()
+    cols = ["sim_time", "kind", "decision", "reason", "extra_minutes", "vehicle", "stop"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
 @app.get("/api/trips/{trip_id}/reroutes")
 def reroutes(trip_id: str):
     """Bir seferdeki kazalar ve yeniden rotalama kayıtları."""
     with psycopg.connect(POSTGRES_URL) as pg:
-        rows = pg.execute("SELECT sim_time, remaining_stops, blocked_segments, solve_seconds, response_seconds,"
-                          " total_minutes FROM reroutes WHERE trip_id = %s ORDER BY id", (trip_id,)).fetchall()
-    cols = ["sim_time", "remaining_stops", "blocked_segments", "solve_seconds", "response_seconds", "total_minutes"]
+        rows = pg.execute("SELECT sim_time, reason, new_stop, remaining_stops, blocked_segments, solve_seconds,"
+                          " response_seconds, total_minutes FROM reroutes WHERE trip_id = %s ORDER BY id",
+                          (trip_id,)).fetchall()
+    cols = ["sim_time", "reason", "new_stop", "remaining_stops", "blocked_segments", "solve_seconds",
+            "response_seconds", "total_minutes"]
     return [dict(zip(cols, r)) for r in rows]
 
 
@@ -273,10 +378,12 @@ def trips(limit: int = 10):
             SELECT t.trip_id, t.departure, t.num_vehicles, t.num_stops, t.total_minutes,
                    (SELECT count(*) FROM deliveries d WHERE d.trip_id = t.trip_id) AS delivered,
                    (SELECT count(*) FROM vehicle_positions p WHERE p.trip_id = t.trip_id) AS positions,
-                   (SELECT count(*) FROM reroutes x WHERE x.trip_id = t.trip_id) AS reroutes
+                   (SELECT count(*) FROM reroutes x WHERE x.trip_id = t.trip_id) AS reroutes,
+                   (SELECT count(*) FROM orders o WHERE o.trip_id = t.trip_id AND o.decision = 'today') AS orders_today,
+                   (SELECT count(*) FROM orders o WHERE o.trip_id = t.trip_id AND o.decision = 'next_day') AS orders_next_day
             FROM trips t ORDER BY t.created_at DESC LIMIT %s""", (limit,)).fetchall()
     cols = ["trip_id", "departure", "num_vehicles", "num_stops", "total_minutes", "delivered", "positions",
-            "reroutes"]
+            "reroutes", "orders_today", "orders_next_day"]
     return [dict(zip(cols, r)) for r in rows]
 
 

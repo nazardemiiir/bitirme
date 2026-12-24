@@ -32,6 +32,7 @@ docker compose up -d                          # Kafka, PostgreSQL, Redis (+ Kafk
 python run_all.py                             # AI + Telemetri + Routing servisleri (canlı harita: http://127.0.0.1:8001)
 python run_simulator.py --speed 60            # (ikinci terminal) araçları başlatır
 python run_simulator.py --speed 20 --incident-at 8   # demo: 8. dakikada otomatik kaza
+python run_simulator.py --speed 20 --order-at 5 15 25 --delivery-at 10   # demo: gün içi alım talepleri + 1 teslimat siparişi
 ```
 
 Veri seti: [Kaggle – New York City Taxi Trip Duration](https://www.kaggle.com/c/nyc-taxi-trip-duration) (`train.zip`). Veri dosyası boyutu nedeniyle repoya eklenmemiştir.
@@ -47,7 +48,8 @@ services/ai/static/index.html  Leaflet canlı harita, simülasyon, kaza ekleme
 services/simulator/sim.py    Araç GPS simülatörü (Kafka producer)
 services/telemetry/main.py   Telemetri servisi: Kafka consumer → Redis + PostgreSQL + WebSocket
 services/telemetry/static/live.html  Canlı filo takibi haritası
-services/routing/worker.py   Routing servisi: kaza bildirimlerini dinler, filoyu yeniden rotalar
+services/routing/worker.py   Routing servisi: kaza ve yeni sipariş olaylarını dinler, filoyu yeniden rotalar
+services/driver/main.py      Sürücü giriş servisi: telefondan gerçek GPS, teslim ve yol bildirimlerini Kafka'ya yazar
 services/events.py           Kafka topic adları ve bağlantı ayarları
 run_all.py                   AI, Telemetri ve Routing servislerini birlikte başlatır
 docker-compose.yml           Kafka, Kafka UI, PostgreSQL, Redis
@@ -72,11 +74,57 @@ Simülatör ──► Kafka ──► Telemetri servisi ──► Redis (son kon
             vehicle-locations
             delivery-events
 
-Kaza:  Harita ──► Kafka [incidents] ──► Routing servisi ──► AI /reroute (OR-Tools, kapalı yollar)
+Kaza / yeni sipariş:
+       Harita ──► Kafka [incidents | new-orders] ──► Routing servisi ──► AI /reroute (OR-Tools, kapalı yollar)
                                                │
                                      Kafka [route-updates] ──► Simülatör (araçlar yeni rotaya geçer)
                                                            └─► Telemetri (PostgreSQL + harita)
 ```
+
+**Kargo kuralı:** paket fiziksel olarak araçta olduğu için yeniden rotalamada her araç **sadece kendi paketlerini**
+dağıtır; değişen yalnızca durak sırası ve sokak güzergâhıdır. OR-Tools'ta her durağa yalnızca paketi taşıyan
+aracın gidebileceği kısıt eklenir (`/reroute` → `keep_assignment`). Atama sadece henüz hiçbir araçta olmayan
+yeni alım taleplerinde serbesttir.
+
+### Telefondan gerçek GPS (Sürücü sayfası)
+
+Simülatörün yerine bir aracı **telefonun gerçek GPS'i** sürebilir. `run_all.py` sürücü servisini de açar
+(ilk seferde `pip install cryptography` gerekir) ve telefonda açılacak adresi yazdırır:
+
+```bash
+python run_simulator.py --speed 5 --driver-vehicle 1    # araç 1'i telefon sürer
+# telefonda (aynı Wi-Fi):  https://<bilgisayarın IP'si>:8443
+```
+
+- Telefon tarayıcıları GPS'i yalnızca HTTPS'te verir; servis kendi ücretsiz sertifikasını üretir
+  (ilk açılışta "bağlantı gizli değil" uyarısı → Gelişmiş → devam et).
+- Sayfadaki **✅ Teslim edildi**, **🚧 Yol kapalı**, **🟢 Yol açıldı** butonları Kafka'ya aynı formatta olay yazar;
+  Telemetri, Routing ve harita mesajın simülatörden mi telefondan mı geldiğini bilmez.
+- Plan New York'ta olduğu için demo modunda telefonun hareketi (mesafe ve yön) New York'taki araca uygulanır
+  (`services/driver/main.py` → `DEMO_SHIFT`). Gerçek kurulumda koordinatlar olduğu gibi gönderilir.
+- **Telefon yoksa:** sayfayı bilgisayarda `https://127.0.0.1:8443` adresinden aç, **🖱 Telefon yok** moduna geç ve
+  haritada gitmek istediğin yere tıkla; araç oraya doğru sürülür (konum yine Sürücü servisi → Kafka yolundan gider).
+- **🧭 Rotayı izle:** araç, sistemin hesapladığı sokak rotasını (mor çizgi) izleyerek sıradaki durağa gider;
+  yol kapanınca yeni rotaya geçer. Mor çizgi yalnızca kalan yolu gösterir.
+- **Teslim kontrolü:** "Teslim edildi" yalnızca kurye durağa 75 m'den yakınken kabul edilir (`DELIVER_RADIUS_M`).
+- **🚧 Yol kapalı** kazayı aracın rotası üzerinde ~600 m önüne koyar ("önümdeki yol kapalı").
+- Kazalar canlı haritada kaza işaretine tıklanıp **Yol açıldı** ile de kaldırılabilir; rotalar normale döner.
+
+### Dinamik sipariş kabulü (kargo senaryosu)
+
+Gün içinde gelen her sipariş için Routing servisi **bugün mü, ertesi gün mü** kararını verir
+(kurallar `services/events.py` içinde ayarlanabilir):
+
+| Sipariş | Kural | Karar |
+|---|---|---|
+| Teslimat siparişi | Paket depoda, dağıtımdaki araçlarda değil | Ertesi gün |
+| Alım talebi | Kesim saatinden (16:00) sonra geldi | Ertesi gün |
+| Alım talebi | OR-Tools ile alımlı/alımsız plan çözülür; ek süre > 10 dk | Ertesi gün |
+| Alım talebi | Bir aracın depoya dönüşü vardiya sonunu (20:00) aşıyor | Ertesi gün |
+| Alım talebi | Diğer durumlar | **Bugün**: en uygun araca eklenir, rotalar canlı güncellenir |
+
+Kararlar Kafka `order-decisions` topic'ine yazılır, PostgreSQL `orders` tablosunda saklanır
+(`/api/trips/{id}/orders`) ve canlı haritada gösterilir (ertesi güne kalanlar gri "Y" işaretiyle).
 
 ## Teknolojiler
 

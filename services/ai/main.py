@@ -65,7 +65,7 @@ class OptimizeRequest(BaseModel):
 class VehicleState(BaseModel):
     vehicle: int
     position: Point            # aracın şu anki konumu
-    remaining: list[int]       # henüz teslim edilmemiş duraklar (stops listesinde 1'den başlayan sıra)
+    remaining: list[int]       # bu aracın henüz teslim edilmemiş durakları (stops listesinde 1'den başlayan sıra)
 
 
 class RerouteRequest(BaseModel):
@@ -75,6 +75,9 @@ class RerouteRequest(BaseModel):
     current_time: datetime             # simülasyonun şu anki saati
     incidents: list[Incident] = []
     time_limit_s: int = Field(2, ge=1, le=30)
+    # True: her durak sadece remaining listesinde geçen araca verilebilir (paket o aracın içinde).
+    # Birden çok aracın listesinde geçen durak (ör. yeni alım talebi) bunlardan herhangi birine verilebilir.
+    keep_assignment: bool = False
 
 
 class Leg(BaseModel):
@@ -143,10 +146,16 @@ def road_context(coords: list[tuple[float, float]], incidents: list[Incident]):
 
 
 def solve_vrp(M: np.ndarray, starts: list[int], ends: list[int], time_limit_s: int,
-              balance: bool = True) -> list[list[int]] | None:
-    """Genel VRP: her aracın başlangıç ve bitiş düğümü ayrı verilebilir."""
+              balance: bool = True, allowed: dict[int, list[int]] | None = None) -> list[list[int]] | None:
+    """Genel VRP: her aracın başlangıç ve bitiş düğümü ayrı verilebilir.
+
+    allowed: düğüm -> o düğüme gidebilecek araçların sırası (paket hangi araçtaysa).
+    """
     manager = pywrapcp.RoutingIndexManager(len(M), len(starts), starts, ends)
     routing = pywrapcp.RoutingModel(manager)
+    for node, vehicles in (allowed or {}).items():
+        # bu durağa yalnızca paketi taşıyan araç(lar) gidebilir
+        routing.VehicleVar(manager.NodeToIndex(node)).SetValues([int(v) for v in vehicles])
     Mi = np.rint(M).astype(int)
 
     def travel_time(a, b):
@@ -284,7 +293,11 @@ def optimize_routes(req: OptimizeRequest):
 
 @app.post("/reroute", response_model=OptimizeResponse)
 def reroute(req: RerouteRequest):
-    """Kaza / yeni durum sonrası: araçlar şu anki konumlarından, teslim edilmemiş durakları yeniden paylaşır."""
+    """Kaza / yeni durum sonrası: araçlar şu anki konumlarından yeniden rotalanır.
+
+    keep_assignment=True ise her araç sadece kendi paketlerini dağıtır (sıra ve yol değişir);
+    False ise teslim edilmemiş duraklar araçlar arasında yeniden paylaşılır.
+    """
     remaining = sorted({s for v in req.vehicles for s in v.remaining if 1 <= s <= len(req.stops)})
     # İç düğümler: 0 = depo, sonra kalan duraklar, sonra araçların konumları
     coords = [(req.depot.lat, req.depot.lon)]
@@ -307,8 +320,17 @@ def reroute(req: RerouteRequest):
         M[:, s] = 10 ** 7
         M[s, s] = 0
 
+    allowed = None
+    if req.keep_assignment:
+        node_of = {s: k + 1 for k, s in enumerate(remaining)}      # durak numarası -> iç düğüm
+        allowed = {}
+        for vi, v in enumerate(req.vehicles):
+            for s in v.remaining:
+                if s in node_of:
+                    allowed.setdefault(node_of[s], []).append(vi)
+
     t0 = time.time()
-    routes = solve_vrp(M, starts, [0] * len(starts), req.time_limit_s)
+    routes = solve_vrp(M, starts, [0] * len(starts), req.time_limit_s, allowed=allowed)
     solve_s = time.time() - t0
     if routes is None:
         raise HTTPException(status_code=422, detail="Yeniden rotalama başarısız oldu.")
